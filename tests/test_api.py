@@ -6,6 +6,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from app.agent import retrieve_rag_context
 from app.api import app
 from app.db import init_db
 from app.services import item_service
@@ -87,6 +88,11 @@ def run_tests() -> None:
             assert r.status_code == 200
             summary = r.json()[0]
             assert summary["item_count"] == 3 and summary["out_of_stock_count"] == 1
+
+            # Verify RAG retriever uses shared item_service without duplicating SQL
+            rag_items, rag_ctx = retrieve_rag_context("Which items at STN-BLR are out of stock?")
+            rag_codes = [it.ItemCode for it in rag_items]
+            assert "ITM-103" in rag_codes and "STN-BLR" in rag_ctx
 
             # Delete item & confirm 404 after delete
             r = client.delete("/items/ITM-999")

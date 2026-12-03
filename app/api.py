@@ -5,8 +5,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query, Request, status
 from fastapi.responses import JSONResponse
 
+from app.agent import get_inventory_agent
 from app.db import init_db
 from app.schemas import (
+    AgentAskRequest,
+    AgentAskResponse,
     InsufficientStockError,
     Item,
     ItemAlreadyExistsError,
@@ -100,3 +103,13 @@ def get_station_summary(
 ) -> list[StationSummary]:
     """Get item counts, total stock quantity, and out-of-stock counts per station."""
     return item_service.get_station_summary(station_code=station_code)
+
+
+@app.post("/agent/ask", response_model=AgentAskResponse, operation_id="ask_inventory_agent")
+def ask_inventory_agent(payload: AgentAskRequest) -> AgentAskResponse:
+    """Ask the local AI model a question or command using tool calling ('tool') or Simple RAG ('rag')."""
+    return get_inventory_agent().ask(
+        question=payload.question,
+        mode=payload.mode,
+        fast=payload.fast,
+    )

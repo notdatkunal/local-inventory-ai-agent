@@ -220,11 +220,16 @@ class LocalToolService:
         matches = TOOL_CALL_PATTERN.findall(raw_text)
         calls: list[ToolCall] = []
         for match in matches:
-            payload = json.loads(match)
-            args = payload.get("arguments", {})
-            if isinstance(args, str):
-                args = json.loads(args)
-            calls.append(ToolCall(name=payload["name"], arguments=args))
+            try:
+                payload = json.loads(match)
+                args = payload.get("arguments", {})
+                if isinstance(args, str):
+                    args = json.loads(args)
+                if not isinstance(args, dict):
+                    continue
+                calls.append(ToolCall(name=payload["name"], arguments=args))
+            except (json.JSONDecodeError, KeyError, TypeError):
+                continue
 
         cleaned_content = TOOL_CALL_PATTERN.sub("", raw_text).strip()
         return cleaned_content, calls
@@ -322,4 +327,27 @@ class LocalToolService:
             latency_ms=total_ms,
             completion_tokens=total_tokens,
             tokens_per_sec=total_tokens / (total_ms / 1000.0),
+        )
+
+    def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 220,
+        temperature: float = 0.0,
+    ) -> ServiceResponse:
+        """Direct completion using a custom master prompt (used for Simple RAG)."""
+        prompt = (
+            f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
+            f"<|im_start|>user\n{user_prompt}<|im_end|>\n"
+            "<|im_start|>assistant\n"
+        )
+        raw_text, comp_tokens, elapsed_ms = self._generate(prompt, max_tokens, temperature)
+        tps = (comp_tokens / (elapsed_ms / 1000.0)) if elapsed_ms > 0 else 0.0
+        return ServiceResponse(
+            content=raw_text.strip(),
+            tool_calls=[],
+            latency_ms=elapsed_ms,
+            completion_tokens=comp_tokens,
+            tokens_per_sec=tps,
         )

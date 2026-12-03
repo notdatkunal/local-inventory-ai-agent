@@ -37,8 +37,11 @@ Always use the project virtualenv (`.venv/bin/...`):
 # Initialize / inspect seeded SQLite database
 .venv/bin/python -m app.db
 
-# Run FastAPI REST server (Swagger UI at http://127.0.0.1:8000/docs)
+# Run FastAPI REST + AI Agent server (Swagger UI at http://127.0.0.1:8000/docs)
 .venv/bin/uvicorn app.api:app --reload
+
+# Run interactive terminal AI chat over SQLite Item DB (Tool Calling + Simple RAG)
+.venv/bin/python -m app.chat
 
 # Run API & shared service-layer tests
 .venv/bin/python -m tests.test_api
