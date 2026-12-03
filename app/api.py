@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Query, Request, status
+from fastapi.responses import JSONResponse
+
+from app.db import init_db
+from app.schemas import (
+    InsufficientStockError,
+    Item,
+    ItemAlreadyExistsError,
+    ItemCreate,
+    ItemNotFoundError,
+    ItemUpdate,
+    QtyAdjustRequest,
+    StationSummary,
+)
+from app.services import item_service
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db(seed=True)
+    yield
+
+
+app = FastAPI(
+    title="Inventory Item API",
+    version="0.1.0",
+    description="REST API over the shared item_service layer (reusable by MCP, tool calling, and RAG).",
+    lifespan=lifespan,
+)
+
+
+@app.exception_handler(ItemNotFoundError)
+async def _not_found_handler(_request: Request, exc: ItemNotFoundError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": str(exc)})
+
+
+@app.exception_handler(ItemAlreadyExistsError)
+async def _conflict_handler(_request: Request, exc: ItemAlreadyExistsError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(exc)})
+
+
+@app.exception_handler(InsufficientStockError)
+async def _stock_error_handler(_request: Request, exc: InsufficientStockError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(exc)})
+
+
+@app.get("/health", operation_id="health_check")
+def health() -> dict[str, str]:
+    """Return service health status."""
+    return {"status": "ok"}
+
+
+@app.get("/items", response_model=list[Item], operation_id="list_items")
+def list_items(
+    station_code: str | None = Query(default=None, description="Filter by station code, e.g. STN-BLR"),
+    query: str | None = Query(default=None, description="Search substring in ItemCode or ItemDesc"),
+    max_qty: int | None = Query(default=None, ge=0, description="Return items with qty <= max_qty"),
+) -> list[Item]:
+    """List inventory items with optional station, search keyword, and low-stock filters."""
+    return item_service.list_items(station_code=station_code, query=query, max_qty=max_qty)
+
+
+@app.get("/items/{item_code}", response_model=Item, operation_id="get_item")
+def get_item(item_code: str) -> Item:
+    """Get a single inventory item by ItemCode."""
+    return item_service.get_item(item_code)
+
+
+@app.post("/items", response_model=Item, status_code=status.HTTP_201_CREATED, operation_id="create_item")
+def create_item(payload: ItemCreate) -> Item:
+    """Create a new inventory item."""
+    return item_service.create_item(payload)
+
+
+@app.put("/items/{item_code}", response_model=Item, operation_id="update_item")
+def update_item(item_code: str, payload: ItemUpdate) -> Item:
+    """Update description, quantity, or station_code for an existing item."""
+    return item_service.update_item(item_code, payload)
+
+
+@app.patch("/items/{item_code}/qty", response_model=Item, operation_id="adjust_item_qty")
+def adjust_item_qty(item_code: str, payload: QtyAdjustRequest) -> Item:
+    """Add or deduct stock quantity for an item."""
+    return item_service.adjust_item_qty(item_code, payload.delta)
+
+
+@app.delete("/items/{item_code}", operation_id="delete_item")
+def delete_item(item_code: str) -> dict[str, str]:
+    """Delete an inventory item by ItemCode."""
+    return item_service.delete_item(item_code)
+
+
+@app.get("/stations/summary", response_model=list[StationSummary], operation_id="get_station_summary")
+def get_station_summary(
+    station_code: str | None = Query(default=None, description="Optional station code filter"),
+) -> list[StationSummary]:
+    """Get item counts, total stock quantity, and out-of-stock counts per station."""
+    return item_service.get_station_summary(station_code=station_code)
