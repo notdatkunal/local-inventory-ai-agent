@@ -29,11 +29,18 @@ def run_tests() -> None:
             items = r.json()
             assert len(items) == 12, f"Expected 12 seeded items, got {len(items)}"
 
-            # Filter by station_code & low stock
+            # Filter by station_code & low stock (<= 12) vs strict less than (< 12)
             r = client.get("/items", params={"station_code": "STN-BLR", "max_qty": 12})
             assert r.status_code == 200
             codes = [it["ItemCode"] for it in r.json()]
             assert codes == ["ITM-102", "ITM-103"], codes
+
+            r = client.get(
+                "/items",
+                params={"station_code": "STN-BLR", "max_qty": 12, "max_qty_exclusive": True},
+            )
+            assert r.status_code == 200
+            assert [it["ItemCode"] for it in r.json()] == ["ITM-103"]
 
             # Filter by station_code & qty strictly above (> 12) vs at least (>= 12)
             r = client.get(

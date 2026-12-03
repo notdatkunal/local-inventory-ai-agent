@@ -93,6 +93,32 @@ GOLDEN_CASES: list[EvalCase] = [
         check_last_items=True,
     ),
     EvalCase(
+        name="qty_less_than_5",
+        prompt="what items have qty less than 5",
+        expected_tool="list_items",
+        expected_codes=["ITM-103", "ITM-302", "ITM-403"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="qty_strict_less_than_4",
+        prompt="Show items with qty less than 4",
+        expected_tool="list_items",
+        expected_codes=["ITM-103", "ITM-403"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="all_items_now",
+        prompt="what items do i have now",
+        expected_tool="list_items",
+        expected_codes=[
+            "ITM-101", "ITM-102", "ITM-103",
+            "ITM-201", "ITM-202", "ITM-203",
+            "ITM-301", "ITM-302", "ITM-303",
+            "ITM-401", "ITM-402", "ITM-403",
+        ],
+        check_last_items=True,
+    ),
+    EvalCase(
         name="get_single_item",
         prompt="Check details for ITM-203",
         expected_tool="get_item",
@@ -108,6 +134,18 @@ GOLDEN_CASES: list[EvalCase] = [
     EvalCase(
         name="restraint_greeting",
         prompt="Hey, are you online? Reply in 4 words.",
+        expected_tool=None,
+        expected_codes=None,
+    ),
+    EvalCase(
+        name="restraint_feedback",
+        prompt="wait it looks in accurate",
+        expected_tool=None,
+        expected_codes=None,
+    ),
+    EvalCase(
+        name="restraint_complaint",
+        prompt="that doesn't look right",
         expected_tool=None,
         expected_codes=None,
     ),

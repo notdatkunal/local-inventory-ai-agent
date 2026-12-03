@@ -37,9 +37,10 @@ def list_items(
     min_qty: int | None = None,
     min_qty_exclusive: bool = False,
     max_qty: int | None = None,
+    max_qty_exclusive: bool = False,
     db_path: str | Path | None = None,
 ) -> list[Item]:
-    """List items with optional filtering by station_code, text query, min_qty (> or >=), or max_qty (<=)."""
+    """List items with optional filtering by station_code, text query, min_qty (> or >=), or max_qty (< or <=)."""
     clauses: list[str] = []
     params: list[object] = []
 
@@ -55,7 +56,8 @@ def list_items(
         clauses.append(f"qty {op} ?")
         params.append(min_qty)
     if max_qty is not None:
-        clauses.append("qty <= ?")
+        op = "<" if max_qty_exclusive else "<="
+        clauses.append(f"qty {op} ?")
         params.append(max_qty)
 
     sql = "SELECT ItemCode, ItemDesc, qty, station_code FROM Item"

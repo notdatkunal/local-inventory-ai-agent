@@ -4,6 +4,7 @@ Thin AI agent & Simple RAG layer over the shared `app.services.item_service`.
 Reuses the exact same database logic and Pydantic models as the FastAPI REST API
 with zero duplicated SQL. Keeps a single CPU-tuned Llama instance warm in RAM,
 retains `last_items` in session state for follow-up exports (Email/Excel/PDF),
+enforces deterministic argument grounding against small-model hallucinations,
 and deterministically formats structured tool output in fast 1-hop mode.
 """
 
@@ -25,16 +26,19 @@ from app.schemas import (
     ItemNotFoundError,
 )
 from app.services import item_service
-from tool_service import DEFAULT_MODEL_PATH, LocalToolService
+from tool_service import DEFAULT_MODEL_PATH, LocalToolService, ToolCall
 
 TOOL_SYSTEM_PROMPT = (
-    "You are an inventory assistant connected to the Item database. "
-    "When the user asks for items by station, quantity threshold, search keyword, item code, "
-    "station summary, or stock updates, call the matching tool immediately with exact arguments. "
-    "For 'above X' / 'more than X' / 'greater than X', use qty_above=X. "
-    "For 'at least X' / 'X or more', use qty_at_least=X. "
-    "For 'out of stock' use max_qty=0. "
-    "If the user is just greeting or chatting without asking about inventory, reply concisely without calling any tool."
+    "You are an inventory assistant connected to the Item database.\n"
+    "Rules:\n"
+    "1. Call a tool ONLY when the user asks to view, list, search, filter, summarize, create, or update inventory.\n"
+    "2. NEVER invent station codes, item codes, numbers, or keywords that the user did not mention.\n"
+    "3. For greetings, feedback, complaints, or unclear follow-ups (e.g. 'hi', 'thanks', 'that looks wrong'), "
+    "reply briefly in plain text WITHOUT calling any tool.\n"
+    "4. To list ALL items with no filter, call list_items with empty arguments {}.\n"
+    "5. For list_items quantity filters, set both qty_op and qty_value: "
+    "'>' for above/more than/greater than, '>=' for at least/or more, "
+    "'<' for less than/below/under, '<=' for at most, '=' with 0 for out of stock items."
 )
 
 RAG_MASTER_PROMPT = (
@@ -48,6 +52,61 @@ _STOPWORDS = {
     "what", "which", "how", "many", "much", "show", "me", "list", "all", "items",
     "item", "stock", "have", "we", "do", "give", "get", "check", "tell", "about",
 }
+
+_NUMBER_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_ZERO_STOCK_PHRASES = ("out of stock", "no stock", "empty", "zero", "depleted", "none left")
+
+
+def _number_in_question(value: int, q_lower: str) -> bool:
+    if re.search(rf"(?<!\d){abs(value)}(?!\d)", q_lower):
+        return True
+    if value == 0 and any(p in q_lower for p in _ZERO_STOCK_PHRASES):
+        return True
+    for word, num in _NUMBER_WORDS.items():
+        if num == abs(value) and re.search(rf"\b{word}\b", q_lower):
+            return True
+    return False
+
+
+def _find_ungrounded_args(question: str, call: ToolCall) -> list[str]:
+    """
+    Deterministic harness guardrail: reject tool calls where the 1.5B model
+    hallucinated station codes, item codes, keywords, or numbers absent from the prompt.
+    """
+    q_lower = question.lower()
+    ungrounded: list[str] = []
+    args = call.arguments
+
+    station = args.get("station_code")
+    if isinstance(station, str) and station.strip():
+        s_clean = station.strip().lower()
+        short = s_clean.removeprefix("stn-")
+        if s_clean not in q_lower and (not short or not re.search(rf"\b{re.escape(short)}\b", q_lower)):
+            ungrounded.append(f"station_code={station!r}")
+
+    item_code = args.get("item_code")
+    if isinstance(item_code, str) and item_code.strip():
+        if item_code.strip().lower() not in q_lower:
+            ungrounded.append(f"item_code={item_code!r}")
+
+    query = args.get("query")
+    if isinstance(query, str) and query.strip():
+        q_terms = [t for t in re.findall(r"[a-z0-9-]+", query.lower()) if len(t) >= 2]
+        if q_terms and not any(term in q_lower for term in q_terms):
+            ungrounded.append(f"query={query!r}")
+
+    qty_val = args.get("qty_value")
+    if qty_val is not None:
+        try:
+            if not _number_in_question(int(qty_val), q_lower):
+                ungrounded.append(f"qty_value={qty_val!r}")
+        except (TypeError, ValueError):
+            ungrounded.append(f"qty_value={qty_val!r}")
+
+    return ungrounded
 
 
 def format_items_table(items: list[Item]) -> str:
@@ -198,41 +257,50 @@ class InventoryAgent:
         @self.service.tool
         def list_items(
             station_code: Annotated[
-                str | None, "Station code filter, e.g. STN-BLR, STN-DEL, STN-MUM, STN-HYD"
+                str | None, "Station code mentioned by user, e.g. STN-BLR, STN-DEL, STN-MUM, STN-HYD"
             ] = None,
-            qty_above: Annotated[
-                int | None,
-                "Strict > filter: only items with qty strictly greater than this number ('above', 'more than', 'greater than')",
+            qty_op: Annotated[
+                Literal[">", ">=", "<", "<=", "="] | None,
+                "Qty comparison: '>' (above/more/greater than), '>=' (at least), '<' (less than/below/under), '<=' (at most), '=' (exact / out of stock)",
             ] = None,
-            qty_at_least: Annotated[
+            qty_value: Annotated[
                 int | None,
-                "Inclusive >= filter: only items with qty >= this number ('at least', 'or more')",
-            ] = None,
-            max_qty: Annotated[
-                int | None,
-                "Inclusive <= filter: only items with qty <= this number ('at most', 'low stock', 'out of stock' = 0)",
+                "Numeric quantity threshold from user (use 0 with qty_op='=' for out of stock)",
             ] = None,
             query: Annotated[
-                str | None, "Optional keyword search in ItemCode or ItemDesc"
+                str | None, "Optional keyword mentioned by user to search ItemCode or ItemDesc"
             ] = None,
         ) -> list[dict[str, Any]]:
-            """List or filter inventory items by station_code, quantity thresholds, or keyword."""
+            """List all items (call with {}) or filter items by station_code, quantity comparison (including out-of-stock qty=0), or keyword."""
+            clean_station = station_code.strip() if isinstance(station_code, str) and station_code.strip() else None
+            clean_query = query.strip() if isinstance(query, str) and query.strip() else None
+
             min_qty: int | None = None
             min_qty_exclusive = False
-            if qty_above is not None:
-                min_qty = int(qty_above)
-                min_qty_exclusive = True
-            elif qty_at_least is not None:
-                min_qty = int(qty_at_least)
-                min_qty_exclusive = False
+            max_qty: int | None = None
+            max_qty_exclusive = False
 
-            max_qty_int = int(max_qty) if max_qty is not None else None
+            if qty_value is not None:
+                val = int(qty_value)
+                op = (qty_op or ">=").strip()
+                if op == ">":
+                    min_qty, min_qty_exclusive = val, True
+                elif op == ">=":
+                    min_qty, min_qty_exclusive = val, False
+                elif op == "<":
+                    max_qty, max_qty_exclusive = val, True
+                elif op == "<=":
+                    max_qty, max_qty_exclusive = val, False
+                elif op == "=":
+                    min_qty, max_qty = val, val
+
             items = item_service.list_items(
-                station_code=station_code,
-                query=query,
+                station_code=clean_station,
+                query=clean_query,
                 min_qty=min_qty,
                 min_qty_exclusive=min_qty_exclusive,
-                max_qty=max_qty_int,
+                max_qty=max_qty,
+                max_qty_exclusive=max_qty_exclusive,
                 db_path=db_path,
             )
             self.last_items = items
@@ -240,7 +308,7 @@ class InventoryAgent:
 
         @self.service.tool
         def get_item(
-            item_code: Annotated[str, "Exact ItemCode, e.g. ITM-101"],
+            item_code: Annotated[str, "Exact ItemCode mentioned by user, e.g. ITM-101"],
         ) -> dict[str, Any]:
             """Get exact details (ItemCode, ItemDesc, qty, station_code) for one item by ItemCode."""
             try:
@@ -297,12 +365,13 @@ class InventoryAgent:
         @self.service.tool
         def get_station_summary(
             station_code: Annotated[
-                str | None, "Optional station code filter, e.g. STN-BLR"
+                str | None, "Optional station code filter mentioned by user, e.g. STN-BLR"
             ] = None,
         ) -> list[dict[str, Any]]:
-            """Get item count, total quantity, and out-of-stock count grouped by station_code."""
+            """Get aggregate station-level summary totals (SKU count and total units). Only use when user asks for a station summary, not to list individual items."""
+            clean_station = station_code.strip() if isinstance(station_code, str) and station_code.strip() else None
             summaries = item_service.get_station_summary(
-                station_code=station_code, db_path=db_path
+                station_code=clean_station, db_path=db_path
             )
             return [s.model_dump() for s in summaries]
 
@@ -331,25 +400,55 @@ class InventoryAgent:
                     tokens_per_sec=round(res.tokens_per_sec, 1),
                 )
 
-            res = (
-                self.service.decide(question, execute=True)
-                if fast
-                else self.service.run(question)
-            )
+            if fast:
+                res = self.service.decide(question, execute=False)
+                valid_calls: list[ToolCall] = []
+                blocked_reasons: list[str] = []
+                for tc in res.tool_calls:
+                    ungrounded = _find_ungrounded_args(question, tc)
+                    if ungrounded:
+                        blocked_reasons.append(", ".join(ungrounded))
+                    else:
+                        tc.result = self.service.execute_tool(tc)
+                        valid_calls.append(tc)
+
+                if res.tool_calls and not valid_calls:
+                    return AgentAskResponse(
+                        mode="tool",
+                        answer=(
+                            "I didn't run a query because that didn't look like a specific inventory filter. "
+                            "Tell me the station code, item code, or quantity condition you want to check."
+                        ),
+                        tool_calls=[],
+                        retrieved_items=[],
+                        latency_ms=round(res.latency_ms, 1),
+                        tokens_per_sec=round(res.tokens_per_sec, 1),
+                    )
+
+                traces = [
+                    AgentToolTrace(name=tc.name, arguments=tc.arguments, result=tc.result)
+                    for tc in valid_calls
+                ]
+                formatted_answer, collected_items = _format_fast_tool_answer(traces)
+                answer = formatted_answer if traces else res.content
+                return AgentAskResponse(
+                    mode="tool",
+                    answer=answer,
+                    tool_calls=traces,
+                    retrieved_items=collected_items,
+                    latency_ms=round(res.latency_ms, 1),
+                    tokens_per_sec=round(res.tokens_per_sec, 1),
+                )
+
+            res = self.service.run(question)
             traces = [
                 AgentToolTrace(name=tc.name, arguments=tc.arguments, result=tc.result)
                 for tc in res.tool_calls
             ]
-
             formatted_answer, collected_items = _format_fast_tool_answer(traces)
-            if fast and traces:
-                answer = formatted_answer
-            else:
-                answer = res.content or formatted_answer
-
             return AgentAskResponse(
                 mode="tool",
-                answer=answer,
+                answer=res.content or formatted_answer,
                 tool_calls=traces,
                 retrieved_items=collected_items,
                 latency_ms=round(res.latency_ms, 1),

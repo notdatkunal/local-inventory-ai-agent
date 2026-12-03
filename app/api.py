@@ -63,7 +63,8 @@ def list_items(
     query: str | None = Query(default=None, description="Search substring in ItemCode or ItemDesc"),
     min_qty: int | None = Query(default=None, ge=0, description="Return items with qty >= min_qty (or > when min_qty_exclusive=true)"),
     min_qty_exclusive: bool = Query(default=False, description="When true, use strict qty > min_qty ('above') instead of qty >= min_qty"),
-    max_qty: int | None = Query(default=None, ge=0, description="Return items with qty <= max_qty"),
+    max_qty: int | None = Query(default=None, ge=0, description="Return items with qty <= max_qty (or < when max_qty_exclusive=true)"),
+    max_qty_exclusive: bool = Query(default=False, description="When true, use strict qty < max_qty ('less than' / 'below') instead of qty <= max_qty"),
 ) -> list[Item]:
     """List inventory items with optional station, search keyword, min_qty, and max_qty filters."""
     return item_service.list_items(
@@ -72,6 +73,7 @@ def list_items(
         min_qty=min_qty,
         min_qty_exclusive=min_qty_exclusive,
         max_qty=max_qty,
+        max_qty_exclusive=max_qty_exclusive,
     )
 
 
