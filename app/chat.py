@@ -10,8 +10,8 @@ def main() -> None:
     agent = InventoryAgent()
     print(f"Ready! (KV warmup: {agent.warmup_ms:.0f} ms)")
     print("Modes:")
-    print("  <question>        -> Tool-calling agent (reads/updates SQLite + natural answer)")
-    print("  /fast <question>  -> Fast 1-hop tool call (~1s, structured JSON output)")
+    print("  <question>        -> Fast 1-hop tool call + exact deterministic table (~1-2s)")
+    print("  /full <question>  -> 2-turn tool call + natural-language LLM summary")
     print("  /rag <question>   -> Simple RAG + master prompt (read-only grounded answer)")
     print("  exit              -> Quit\n")
 
@@ -29,25 +29,26 @@ def main() -> None:
             break
 
         mode = "tool"
-        fast = False
+        fast = True
         question = raw
 
         if raw.startswith("/rag "):
             mode = "rag"
+            fast = False
             question = raw[5:].strip()
-        elif raw.startswith("/fast "):
+        elif raw.startswith("/full "):
             mode = "tool"
-            fast = True
+            fast = False
             question = raw[6:].strip()
 
         res = agent.ask(question=question, mode=mode, fast=fast)
         if res.tool_calls:
             for tc in res.tool_calls:
-                print(f"  [tool] {tc.name}({tc.arguments}) => {json.dumps(tc.result)}")
+                print(f"  [tool] {tc.name}({json.dumps(tc.arguments)})")
         if mode == "rag":
             codes = ", ".join(it.ItemCode for it in res.retrieved_items)
             print(f"  [rag context] {codes}")
-        print(f"AI> {res.answer}")
+        print(f"AI>\n{res.answer}")
         print(f"    ({res.latency_ms:.0f} ms @ {res.tokens_per_sec:.1f} tok/s)\n")
 
 

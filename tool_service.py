@@ -8,7 +8,7 @@ import time
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Callable, Literal, Union, get_args, get_origin, get_type_hints
 
 from llama_cpp import Llama
 
@@ -36,6 +36,13 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
     origin = get_origin(py_type)
     args = get_args(py_type)
 
+    if origin is Annotated and args:
+        base_schema = _python_type_to_json_schema(args[0])
+        for meta in args[1:]:
+            if isinstance(meta, str) and meta.strip():
+                base_schema["description"] = meta.strip()
+        return base_schema
+
     if origin in (Union, types.UnionType):
         non_none = [a for a in args if a is not type(None)]
         if len(non_none) == 1:
@@ -61,7 +68,7 @@ def _python_type_to_json_schema(py_type: Any) -> dict[str, Any]:
 
 def function_to_tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
     sig = inspect.signature(fn)
-    hints = get_type_hints(fn)
+    hints = get_type_hints(fn, include_extras=True)
     doc = inspect.getdoc(fn) or f"Execute {fn.__name__}"
     description = doc.splitlines()[0].strip()
 
@@ -236,7 +243,17 @@ class LocalToolService:
 
     def execute_tool(self, call: ToolCall) -> Any:
         if call.name in self._tool_handlers:
-            return self._tool_handlers[call.name](**call.arguments)
+            fn = self._tool_handlers[call.name]
+            sig = inspect.signature(fn)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            kwargs = (
+                call.arguments
+                if accepts_var_kw
+                else {k: v for k, v in call.arguments.items() if k in sig.parameters}
+            )
+            return fn(**kwargs)
         if self._mcp_executor is not None:
             return self._mcp_executor(call.name, call.arguments)
         raise KeyError(f"No handler registered for tool '{call.name}'")

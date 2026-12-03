@@ -34,10 +34,12 @@ def _row_to_item(row: sqlite3.Row) -> Item:
 def list_items(
     station_code: str | None = None,
     query: str | None = None,
+    min_qty: int | None = None,
+    min_qty_exclusive: bool = False,
     max_qty: int | None = None,
     db_path: str | Path | None = None,
 ) -> list[Item]:
-    """List items with optional filtering by station_code, text query, or max_qty (for low stock)."""
+    """List items with optional filtering by station_code, text query, min_qty (> or >=), or max_qty (<=)."""
     clauses: list[str] = []
     params: list[object] = []
 
@@ -48,6 +50,10 @@ def list_items(
         clauses.append("(LOWER(ItemCode) LIKE LOWER(?) OR LOWER(ItemDesc) LIKE LOWER(?))")
         like = f"%{query.strip()}%"
         params.extend([like, like])
+    if min_qty is not None:
+        op = ">" if min_qty_exclusive else ">="
+        clauses.append(f"qty {op} ?")
+        params.append(min_qty)
     if max_qty is not None:
         clauses.append("qty <= ?")
         params.append(max_qty)

@@ -61,10 +61,18 @@ def health() -> dict[str, str]:
 def list_items(
     station_code: str | None = Query(default=None, description="Filter by station code, e.g. STN-BLR"),
     query: str | None = Query(default=None, description="Search substring in ItemCode or ItemDesc"),
+    min_qty: int | None = Query(default=None, ge=0, description="Return items with qty >= min_qty (or > when min_qty_exclusive=true)"),
+    min_qty_exclusive: bool = Query(default=False, description="When true, use strict qty > min_qty ('above') instead of qty >= min_qty"),
     max_qty: int | None = Query(default=None, ge=0, description="Return items with qty <= max_qty"),
 ) -> list[Item]:
-    """List inventory items with optional station, search keyword, and low-stock filters."""
-    return item_service.list_items(station_code=station_code, query=query, max_qty=max_qty)
+    """List inventory items with optional station, search keyword, min_qty, and max_qty filters."""
+    return item_service.list_items(
+        station_code=station_code,
+        query=query,
+        min_qty=min_qty,
+        min_qty_exclusive=min_qty_exclusive,
+        max_qty=max_qty,
+    )
 
 
 @app.get("/items/{item_code}", response_model=Item, operation_id="get_item")

@@ -35,6 +35,21 @@ def run_tests() -> None:
             codes = [it["ItemCode"] for it in r.json()]
             assert codes == ["ITM-102", "ITM-103"], codes
 
+            # Filter by station_code & qty strictly above (> 12) vs at least (>= 12)
+            r = client.get(
+                "/items",
+                params={"station_code": "STN-BLR", "min_qty": 12, "min_qty_exclusive": True},
+            )
+            assert r.status_code == 200
+            assert [it["ItemCode"] for it in r.json()] == ["ITM-101"]
+
+            r = client.get(
+                "/items",
+                params={"station_code": "STN-BLR", "min_qty": 12, "min_qty_exclusive": False},
+            )
+            assert r.status_code == 200
+            assert [it["ItemCode"] for it in r.json()] == ["ITM-101", "ITM-102"]
+
             # Search by description keyword
             r = client.get("/items", params={"query": "valve"})
             assert r.status_code == 200
