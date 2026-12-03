@@ -24,7 +24,7 @@ Everything lives inside this folder (`.venv/`, `models/`, `data/`) with no globa
 ## Local LLM Performance Rules (CPU-Only)
 
 This machine runs **CPU-only** (Intel Core i5-10310U, 4 physical cores / 8 threads, AVX2 + FMA, 16 GB RAM, Python 3.14 `.venv`).
-- Default model: `models/qwen2.5-1.5b-instruct-q4_k_m.gguf` (`Q4_K_M`, non-thinking instruct model).
+- Default model: `models/qwen2.5-3b-instruct-q4_k_m.gguf` (`Q4_K_M`, non-thinking instruct model; falls back to `qwen2.5-1.5b-instruct-q4_k_m.gguf` if absent, overridable via `INVENTORY_MODEL_PATH`). See `docs/model-upgrade.md` for the 1.5B vs 3B benchmark rationale (77.3% → 100.0% on the 22-case eval suite).
 - **Mandatory `llama-cpp-python` tuning:** Keep `n_threads=4`, `n_threads_batch=4`, and `flash_attn=False`. Using 8 threads (SMT) or `flash_attn=True` on this CPU drops throughput by ~40–50%.
 - **Latency:** Keep one `Llama` instance alive across requests and run KV-cache prefix warmup (`warmup()`) once after registering tools.
 - Prefer single-hop `decide()` over 2-turn `run()` when callers only need structured tool execution output.

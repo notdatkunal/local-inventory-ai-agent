@@ -6,13 +6,14 @@ from app.agent import InventoryAgent
 
 
 def main() -> None:
-    print("Loading local Qwen2.5-1.5B inventory agent & warming KV cache...")
+    print("Loading local inventory agent & warming KV cache...")
     agent = InventoryAgent()
-    print(f"Ready! (KV warmup: {agent.warmup_ms:.0f} ms)")
+    print(f"Ready! Model: {agent.service.model_path.name} (KV warmup: {agent.warmup_ms:.0f} ms)")
     print("Modes:")
-    print("  <question>        -> Fast 1-hop tool call + exact deterministic table (~1-2s)")
+    print("  <question>        -> Fast 1-hop tool call + exact deterministic table (3-turn memory)")
     print("  /full <question>  -> 2-turn tool call + natural-language LLM summary")
     print("  /rag <question>   -> Simple RAG + master prompt (read-only grounded answer)")
+    print("  /reset            -> Clear conversation memory")
     print("  exit              -> Quit\n")
 
     while True:
@@ -27,6 +28,10 @@ def main() -> None:
         if raw.lower() in {"exit", "quit", "q"}:
             print("Bye!")
             break
+        if raw.lower() == "/reset":
+            agent.reset_history()
+            print("Memory cleared.\n")
+            continue
 
         mode = "tool"
         fast = True

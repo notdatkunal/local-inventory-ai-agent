@@ -12,8 +12,18 @@ from typing import Annotated, Any, Callable, Literal, Union, get_args, get_origi
 
 from llama_cpp import Llama
 
-DEFAULT_MODEL_PATH = Path(__file__).parent / "models" / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+MODELS_DIR = Path(__file__).parent / "models"
+MODEL_3B_PATH = MODELS_DIR / "qwen2.5-3b-instruct-q4_k_m.gguf"
+MODEL_1_5B_PATH = MODELS_DIR / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+DEFAULT_MODEL_PATH = MODEL_3B_PATH
 TOOL_CALL_PATTERN = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def resolve_default_model_path() -> Path:
+    env_path = os.getenv("INVENTORY_MODEL_PATH")
+    if env_path:
+        return Path(env_path)
+    return MODEL_3B_PATH if MODEL_3B_PATH.exists() else MODEL_1_5B_PATH
 
 
 @dataclass
@@ -106,7 +116,7 @@ class LocalToolService:
 
     def __init__(
         self,
-        model_path: str | Path = DEFAULT_MODEL_PATH,
+        model_path: str | Path | None = None,
         system_prompt: str = (
             "You are a helpful assistant. When a tool matches the user's request, "
             "call it directly with the extracted arguments instead of asking first. "
@@ -122,7 +132,7 @@ class LocalToolService:
         decode_threads = n_threads or physical_cores
         batch_threads = n_threads_batch or physical_cores
 
-        self.model_path = Path(model_path)
+        self.model_path = Path(model_path) if model_path is not None else resolve_default_model_path()
         self.system_prompt = system_prompt
         self.llm = Llama(
             model_path=str(self.model_path),
@@ -258,12 +268,28 @@ class LocalToolService:
             return self._mcp_executor(call.name, call.arguments)
         raise KeyError(f"No handler registered for tool '{call.name}'")
 
+    @staticmethod
+    def _format_history(history: list[str] | list[tuple[str, str]] | None) -> str:
+        if not history:
+            return ""
+        chunks: list[str] = []
+        for entry in history:
+            if isinstance(entry, str):
+                chunks.append(entry)
+            else:
+                u, a = entry
+                chunks.append(
+                    f"<|im_start|>user\n{u}<|im_end|>\n<|im_start|>assistant\n{a}<|im_end|>\n"
+                )
+        return "".join(chunks)
+
     def decide(
         self,
         user_prompt: str,
         execute: bool = True,
         max_tokens: int = 160,
         temperature: float = 0.0,
+        history: list[tuple[str, str]] | None = None,
     ) -> ServiceResponse:
         """
         Single-hop fast path: decides whether to call tool(s) or reply directly.
@@ -272,6 +298,7 @@ class LocalToolService:
         """
         prompt = (
             f"{self._system_block()}"
+            f"{self._format_history(history)}"
             f"<|im_start|>user\n{user_prompt}<|im_end|>\n"
             "<|im_start|>assistant\n"
         )
@@ -296,6 +323,7 @@ class LocalToolService:
         user_prompt: str,
         max_tokens: int = 200,
         temperature: float = 0.0,
+        history: list[tuple[str, str]] | None = None,
     ) -> ServiceResponse:
         """
         Full agent loop: calls tool(s) if needed, feeds `<tool_response>` back into
@@ -304,6 +332,7 @@ class LocalToolService:
         t_start = time.perf_counter()
         base_prompt = (
             f"{self._system_block()}"
+            f"{self._format_history(history)}"
             f"<|im_start|>user\n{user_prompt}<|im_end|>\n"
             "<|im_start|>assistant\n"
         )

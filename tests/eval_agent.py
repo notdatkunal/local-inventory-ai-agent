@@ -1,22 +1,26 @@
 """
-Automated Eval Harness for InventoryAgent (Use Case 1 + core inventory checks).
+Automated Eval Harness for InventoryAgent (Use Case 1 + casual phrasing + multi-turn memory).
 
-Runs golden natural-language prompts against a fresh temp SQLite DB using the
-local Qwen2.5-1.5B model and grades:
-  1. Correct tool selection (and restraint on greetings)
-  2. Exact returned ItemCodes (including strict `>` vs inclusive `>=` boundaries)
-  3. Session `last_items` state integrity (for Phase 2 Email/Excel/PDF exports)
-  4. Per-query latency on CPU
+Supports `--model <path>` to benchmark models (e.g. Qwen2.5-1.5B vs Qwen2.5-3B)
+side-by-side on the exact same golden suite against a fresh temp SQLite DB.
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.agent import InventoryAgent
+
+ALL_12_CODES = [
+    "ITM-101", "ITM-102", "ITM-103",
+    "ITM-201", "ITM-202", "ITM-203",
+    "ITM-301", "ITM-302", "ITM-303",
+    "ITM-401", "ITM-402", "ITM-403",
+]
 
 
 @dataclass(frozen=True)
@@ -26,9 +30,11 @@ class EvalCase:
     expected_tool: str | None
     expected_codes: list[str] | None = None
     check_last_items: bool = False
+    setup_prompts: tuple[str, ...] = ()
 
 
 GOLDEN_CASES: list[EvalCase] = [
+    # --- Use Case 1: Station + Qty Above / At Least ---
     EvalCase(
         name="uc1_blr_above_10",
         prompt="Show me items from STN-BLR with qty above 10",
@@ -85,9 +91,24 @@ GOLDEN_CASES: list[EvalCase] = [
         expected_codes=["ITM-301", "ITM-302", "ITM-303"],
         check_last_items=True,
     ),
+    # --- Real-world casual & boundary queries captured from user testing ---
     EvalCase(
         name="out_of_stock_blr",
         prompt="Which items at STN-BLR are out of stock?",
+        expected_tool="list_items",
+        expected_codes=["ITM-103"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="short_zero_qty",
+        prompt="0 qty ?",
+        expected_tool="list_items",
+        expected_codes=["ITM-103"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="all_stations_zero_qty",
+        prompt="all station codes with qty 0",
         expected_tool="list_items",
         expected_codes=["ITM-103"],
         check_last_items=True,
@@ -107,15 +128,27 @@ GOLDEN_CASES: list[EvalCase] = [
         check_last_items=True,
     ),
     EvalCase(
+        name="short_more_than_5",
+        prompt="more than 5 ?",
+        expected_tool="list_items",
+        expected_codes=[
+            "ITM-101", "ITM-102", "ITM-201", "ITM-202", "ITM-203",
+            "ITM-301", "ITM-303", "ITM-401", "ITM-402",
+        ],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="casual_what_items_here",
+        prompt="what items do we have here",
+        expected_tool="list_items",
+        expected_codes=ALL_12_CODES,
+        check_last_items=True,
+    ),
+    EvalCase(
         name="all_items_now",
         prompt="what items do i have now",
         expected_tool="list_items",
-        expected_codes=[
-            "ITM-101", "ITM-102", "ITM-103",
-            "ITM-201", "ITM-202", "ITM-203",
-            "ITM-301", "ITM-302", "ITM-303",
-            "ITM-401", "ITM-402", "ITM-403",
-        ],
+        expected_codes=ALL_12_CODES,
         check_last_items=True,
     ),
     EvalCase(
@@ -125,38 +158,50 @@ GOLDEN_CASES: list[EvalCase] = [
         expected_codes=["ITM-203"],
         check_last_items=True,
     ),
+    # --- Multi-turn rolling memory checks ---
     EvalCase(
-        name="station_summary_del",
-        prompt="Give me a station summary for STN-DEL",
-        expected_tool="get_station_summary",
-        expected_codes=None,
+        name="multiturn_blr_then_above12",
+        setup_prompts=("Show all items at STN-BLR",),
+        prompt="only above 12",
+        expected_tool="list_items",
+        expected_codes=["ITM-101"],
+        check_last_items=True,
     ),
+    EvalCase(
+        name="multiturn_del_then_below10",
+        setup_prompts=("Show all items at STN-DEL",),
+        prompt="now less than 10",
+        expected_tool="list_items",
+        expected_codes=["ITM-202"],
+        check_last_items=True,
+    ),
+    # --- Restraint checks (must NOT call tools) ---
     EvalCase(
         name="restraint_greeting",
         prompt="Hey, are you online? Reply in 4 words.",
         expected_tool=None,
-        expected_codes=None,
     ),
     EvalCase(
         name="restraint_feedback",
         prompt="wait it looks in accurate",
         expected_tool=None,
-        expected_codes=None,
     ),
     EvalCase(
-        name="restraint_complaint",
-        prompt="that doesn't look right",
+        name="restraint_meta_query",
+        prompt="yo what is this query?",
         expected_tool=None,
-        expected_codes=None,
     ),
 ]
 
 
-def run_eval() -> int:
+def run_eval(model_path: str | None = None) -> int:
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "eval_inventory.db"
-        agent = InventoryAgent(db_path=db_path)
-        print(f"Loaded local InventoryAgent (KV warmup: {agent.warmup_ms:.0f} ms)")
+        agent = InventoryAgent(model_path=model_path, db_path=db_path)
+        print(
+            f"Loaded {agent.service.model_path.name} "
+            f"(KV warmup: {agent.warmup_ms:.0f} ms)"
+        )
         print(f"Running {len(GOLDEN_CASES)} golden eval cases in fast 1-hop mode...\n")
 
         passed = 0
@@ -164,7 +209,16 @@ def run_eval() -> int:
         failures: list[str] = []
 
         for case in GOLDEN_CASES:
-            res = agent.ask(case.prompt, mode="tool", fast=True)
+            agent.reset_history()
+            for setup_q in case.setup_prompts:
+                agent.ask(setup_q, mode="tool", fast=True, use_history=True)
+
+            res = agent.ask(
+                case.prompt,
+                mode="tool",
+                fast=True,
+                use_history=bool(case.setup_prompts),
+            )
             latencies.append(res.latency_ms)
 
             actual_tool = res.tool_calls[0].name if res.tool_calls else None
@@ -183,12 +237,12 @@ def run_eval() -> int:
             if not reasons:
                 passed += 1
                 print(
-                    f"[PASS] {case.name:<26} | {res.latency_ms:>6.0f} ms | "
+                    f"[PASS] {case.name:<27} | {res.latency_ms:>6.0f} ms | "
                     f"tool={actual_tool} {actual_args}"
                 )
             else:
                 msg = (
-                    f"[FAIL] {case.name:<26} | {res.latency_ms:>6.0f} ms | "
+                    f"[FAIL] {case.name:<27} | {res.latency_ms:>6.0f} ms | "
                     f"{'; '.join(reasons)} | args={actual_args}"
                 )
                 print(msg)
@@ -199,6 +253,7 @@ def run_eval() -> int:
         p95_ms = latencies_sorted[min(len(latencies_sorted) - 1, int(len(latencies_sorted) * 0.95))]
 
         print("\n=== Eval Scorecard ===")
+        print(f"Model : {agent.service.model_path.name}")
         print(f"Score : {passed}/{len(GOLDEN_CASES)} ({(passed / len(GOLDEN_CASES)) * 100:.1f}%)")
         print(f"Speed : avg {avg_ms:.0f} ms | p95 {p95_ms:.0f} ms")
         if failures:
@@ -209,5 +264,12 @@ def run_eval() -> int:
         return 0
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run local LLM inventory eval harness.")
+    parser.add_argument("--model", default=None, help="Path to GGUF model file to evaluate.")
+    args = parser.parse_args()
+    return run_eval(model_path=args.model)
+
+
 if __name__ == "__main__":
-    sys.exit(run_eval())
+    sys.exit(main())
