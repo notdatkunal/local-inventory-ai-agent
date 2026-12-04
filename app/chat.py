@@ -32,6 +32,9 @@ def main() -> None:
             agent.reset_history()
             print("Memory cleared.\n")
             continue
+        if raw in {"/rag", "/full"}:
+            print(f"Usage: {raw} <your question>\n")
+            continue
 
         mode = "tool"
         fast = True

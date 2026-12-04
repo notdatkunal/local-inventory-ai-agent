@@ -154,8 +154,22 @@ GOLDEN_CASES: list[EvalCase] = [
     EvalCase(
         name="get_single_item",
         prompt="Check details for ITM-203",
-        expected_tool="get_item",
+        expected_tool="list_items",
         expected_codes=["ITM-203"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="search_by_description",
+        prompt="okay now how about stainless steel hex",
+        expected_tool="list_items",
+        expected_codes=["ITM-201"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="search_code_by_desc",
+        prompt="tell me what stainless steel hex item code is",
+        expected_tool="list_items",
+        expected_codes=["ITM-201"],
         check_last_items=True,
     ),
     # --- Multi-turn rolling memory checks ---
@@ -189,6 +203,12 @@ GOLDEN_CASES: list[EvalCase] = [
     EvalCase(
         name="restraint_meta_query",
         prompt="yo what is this query?",
+        expected_tool=None,
+    ),
+    EvalCase(
+        name="restraint_good_after_list",
+        setup_prompts=("what do we have here??",),
+        prompt="good",
         expected_tool=None,
     ),
 ]
@@ -229,6 +249,8 @@ def run_eval(model_path: str | None = None) -> int:
             reasons: list[str] = []
             if actual_tool != case.expected_tool:
                 reasons.append(f"tool={actual_tool!r} (expected {case.expected_tool!r})")
+            if case.expected_tool is None and res.answer.startswith("0"):
+                reasons.append(f"leaked leading '0' in reply: {res.answer!r}")
             if case.expected_codes is not None and actual_codes != case.expected_codes:
                 reasons.append(f"codes={actual_codes} (expected {case.expected_codes})")
             if case.check_last_items and last_codes != case.expected_codes:

@@ -32,12 +32,14 @@ MAX_HISTORY_TURNS = 3
 TOOL_SYSTEM_PROMPT = (
     "You are an inventory assistant connected to the SQLite Item database.\n"
     "Rules:\n"
-    "1. Call a tool immediately whenever the user asks to view, list, search, filter, or update items—even with short follow-ups like '0 qty ?', 'more than 5 ?', 'list all', or 'what items do we have'.\n"
+    "1. Call list_items immediately whenever the user asks what items we have or asks to view, list, search, or filter items—even with terse wording.\n"
     "2. To list all items across all stations, call list_items with empty arguments {}.\n"
-    "3. For quantity filters on list_items, set qty_op and qty_value (no station_code is required unless the user named one): "
-    "'>' (above/more/greater than), '>=' (at least/or more), '<' (less than/below/under), '<=' (at most), '=' with 0 (out of stock / 0 qty).\n"
-    "4. NEVER invent station codes, item codes, numbers, or keywords not present in the user's message or recent chat history.\n"
-    "5. For greetings, feedback, complaints, or meta questions (e.g. 'hi', 'that looks wrong', 'what is this query?'), reply briefly in plain text WITHOUT calling any tool."
+    "3. For an ItemCode (e.g. ITM-403) OR a product description (e.g. stainless steel hex, valve), pass it to list_items(query=...).\n"
+    "4. For quantity filters on list_items, set qty_op and qty_value: "
+    "'>' for above/more/greater than, '>=' for at least, '<' for less/below/under, '<=' for at most, '=' for exact quantity or out-of-stock.\n"
+    "5. If the user narrows a previous station query in a follow-up (e.g. filtering by quantity after viewing a station), keep that station_code.\n"
+    "6. NEVER invent station codes, item codes, numbers, or keywords absent from the user's message or recent chat history.\n"
+    "7. For greetings, acknowledgements, feedback, complaints (e.g. saying output looks wrong or inaccurate), or meta questions, reply briefly in plain English WITHOUT calling any tool."
 )
 
 RAG_MASTER_PROMPT = (
@@ -57,6 +59,7 @@ _NUMBER_WORDS = {
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
 }
 _ZERO_STOCK_PHRASES = ("out of stock", "no stock", "empty", "zero", "depleted", "none left")
+_NON_STATION_WORDS = {"all", "any", "here", "none", "null", "everywhere", "current"}
 
 
 def _number_in_text(value: int, text_lower: str) -> bool:
@@ -308,23 +311,27 @@ class InventoryAgent:
         @self.service.tool
         def list_items(
             station_code: Annotated[
-                str | None, "Optional station code (e.g. STN-BLR, STN-DEL, STN-MUM, STN-HYD)"
+                str | None, "Optional station code; omit unless the user explicitly names a station"
             ] = None,
             qty_op: Annotated[
                 Literal[">", ">=", "<", "<=", "="] | None,
-                "Qty operator: '>' (above/more), '>=' (at least), '<' (less/below/under), '<=' (at most), '=' (exact / 0 qty)",
+                "Qty operator: '>' (above/more), '>=' (at least), '<' (less/below/under), '<=' (at most), '=' (exact or out of stock)",
             ] = None,
             qty_value: Annotated[
                 int | None,
-                "Numeric qty threshold (0 with '=' for out of stock / 0 qty)",
+                "Numeric qty threshold (use 0 with '=' for out of stock)",
             ] = None,
             query: Annotated[
-                str | None, "Optional keyword in ItemCode or ItemDesc"
+                str | None, "Optional ItemCode (e.g. ITM-403) or description keyword (e.g. stainless steel hex, valve)"
             ] = None,
+            **extra: Any,
         ) -> list[dict[str, Any]]:
-            """List all items (call with {}) or filter items by station_code, quantity comparison, or keyword."""
+            """List all items (call with {}) or search/filter items by ItemCode, description keyword, station_code, or quantity."""
             clean_station = station_code.strip() if isinstance(station_code, str) and station_code.strip() else None
-            clean_query = query.strip() if isinstance(query, str) and query.strip() else None
+            if clean_station and clean_station.lower() in _NON_STATION_WORDS:
+                clean_station = None
+            raw_query = query or extra.get("item_code")
+            clean_query = raw_query.strip() if isinstance(raw_query, str) and raw_query.strip() else None
 
             min_qty: int | None = None
             min_qty_exclusive = False
@@ -356,18 +363,6 @@ class InventoryAgent:
             )
             self.last_items = items
             return [it.model_dump() for it in items]
-
-        @self.service.tool
-        def get_item(
-            item_code: Annotated[str, "Exact ItemCode, e.g. ITM-101"],
-        ) -> dict[str, Any]:
-            """Get exact details (ItemCode, ItemDesc, qty, station_code) for one ItemCode."""
-            try:
-                item = item_service.get_item(item_code, db_path=db_path)
-                self.last_items = [item]
-                return item.model_dump()
-            except ItemNotFoundError as exc:
-                return {"error": str(exc)}
 
         @self.service.tool
         def adjust_item_qty(

@@ -86,7 +86,10 @@ def function_to_tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
     required: list[str] = []
 
     for param_name, param in sig.parameters.items():
-        if param_name == "self":
+        if param_name == "self" or param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
             continue
         py_type = hints.get(param_name, str)
         properties[param_name] = _python_type_to_json_schema(py_type)
