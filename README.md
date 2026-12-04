@@ -78,10 +78,34 @@ Creates `data/inventory.db` with the `Item` table (`ItemCode`, `ItemDesc`, `qty`
 
 ## Running the Project
 
-### Interactive AI Chat CLI
+### Quick Commands (Run the Agent)
 ```bash
+# 1. Start the interactive AI Agent CLI (recommended — fast 1-hop + 3-turn memory)
 .venv/bin/python -m app.chat
+
+# 2. Run the AI Agent with a specific GGUF model (e.g. 1.5B instead of default 3B)
+INVENTORY_MODEL_PATH=models/qwen2.5-1.5b-instruct-q4_k_m.gguf .venv/bin/python -m app.chat
+
+# 3. Start the FastAPI REST + AI Agent HTTP server (Swagger UI at http://127.0.0.1:8000/docs)
+.venv/bin/uvicorn app.api:app --reload
+
+# 4. Run the standalone local tool-calling demo/benchmark
+.venv/bin/python test.py
+
+# 5. Run the 31-case automated live AI Agent eval harness
+.venv/bin/python -m tests.eval_agent
 ```
+
+Or invoke `InventoryAgent` directly from Python:
+```python
+from app.agent import InventoryAgent
+
+agent = InventoryAgent()
+res = agent.ask("Show me items from STN-BLR with qty above 10", mode="tool", fast=True)
+print(res.answer)
+```
+
+### Interactive AI Chat CLI (`.venv/bin/python -m app.chat`)
 Example session:
 * `Show me items from STN-BLR with qty above 12`
 * `only above 10` *(uses 3-turn memory)*
