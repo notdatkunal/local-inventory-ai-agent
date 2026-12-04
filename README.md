@@ -39,6 +39,7 @@ flowchart TD
 Deep-dive docs:
 * [Architecture & RAG vs Tool Calling vs MCP](docs/architecture.md)
 * [Model Upgrade Decision (Qwen2.5-1.5B → Qwen2.5-3B)](docs/model-upgrade.md)
+* [Production Read-Only Sybase Architecture & Guardrails (500+ Tables)](docs/sybase-readonly-architecture.md)
 * [Agent Guidelines (`AGENTS.md`)](AGENTS.md)
 
 ---
@@ -147,8 +148,9 @@ curl -X POST http://127.0.0.1:8000/agent/ask \
 │   ├── test_api.py               # REST API, search, and service-layer tests
 │   └── eval_agent.py             # 31-case automated live LLM eval harness
 ├── docs/
-│   ├── architecture.md           # Reuse architecture & RAG vs Tool Calling vs MCP
-│   └── model-upgrade.md          # 1.5B → 3B benchmark & decision record
+│   ├── architecture.md               # Reuse architecture & RAG vs Tool Calling vs MCP
+│   ├── model-upgrade.md              # 1.5B → 3B benchmark & decision record
+│   └── sybase-readonly-architecture.md # 500-table live Sybase read-only design & guardrails
 ├── AGENTS.md                     # Coding agent rules & tuning constraints
 └── requirements.txt
 ```
