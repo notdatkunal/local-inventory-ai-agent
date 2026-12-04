@@ -32,14 +32,14 @@ MAX_HISTORY_TURNS = 3
 TOOL_SYSTEM_PROMPT = (
     "You are an inventory assistant connected to the SQLite Item database.\n"
     "Rules:\n"
-    "1. Call list_items immediately whenever the user asks what items we have or asks to view, list, search, or filter items—even with terse wording.\n"
+    "1. Call list_items immediately whenever the user asks what items we have, asks where a part/product is, checks a product/item, or names any part or equipment—even with terse wording.\n"
     "2. To list all items across all stations, call list_items with empty arguments {}.\n"
-    "3. For an ItemCode (e.g. ITM-403) OR a product description (e.g. stainless steel hex, valve), pass it to list_items(query=...).\n"
+    "3. Whenever the user mentions an ItemCode OR any part/product description words (even short 1-3 word phrases), pass those words to list_items(query=...).\n"
     "4. For quantity filters on list_items, set qty_op and qty_value: "
     "'>' for above/more/greater than, '>=' for at least, '<' for less/below/under, '<=' for at most, '=' for exact quantity or out-of-stock.\n"
     "5. If the user narrows a previous station query in a follow-up (e.g. filtering by quantity after viewing a station), keep that station_code.\n"
     "6. NEVER invent station codes, item codes, numbers, or keywords absent from the user's message or recent chat history.\n"
-    "7. For greetings, acknowledgements, feedback, complaints (e.g. saying output looks wrong or inaccurate), or meta questions, reply briefly in plain English WITHOUT calling any tool."
+    "7. For pure greetings, acknowledgements, feedback, complaints (e.g. saying output looks wrong or inaccurate), or meta questions with no item/part mentioned, reply briefly in plain English WITHOUT calling any tool."
 )
 
 RAG_MASTER_PROMPT = (
@@ -322,7 +322,7 @@ class InventoryAgent:
                 "Numeric qty threshold (use 0 with '=' for out of stock)",
             ] = None,
             query: Annotated[
-                str | None, "Optional ItemCode (e.g. ITM-403) or description keyword (e.g. stainless steel hex, valve)"
+                str | None, "Optional ItemCode or part/product description words from the user"
             ] = None,
             **extra: Any,
         ) -> list[dict[str, Any]]:

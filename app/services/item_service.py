@@ -7,6 +7,7 @@ these functions directly—keeping SQL, validation, and stock rules in one place
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 
@@ -31,6 +32,26 @@ def _row_to_item(row: sqlite3.Row) -> Item:
     )
 
 
+_QUERY_FILLER = {"the", "a", "an", "for", "of", "item", "items", "product", "products"}
+
+
+def _normalize_search_token(token: str) -> str:
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith(("ches", "shes", "xes", "ses")):
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def _tokenize_query(query: str) -> list[str]:
+    raw_tokens = re.findall(r"[a-z0-9-]+", query.lower())
+    meaningful = [t for t in raw_tokens if t not in _QUERY_FILLER]
+    tokens = meaningful or raw_tokens
+    return [_normalize_search_token(t) for t in tokens]
+
+
 def list_items(
     station_code: str | None = None,
     query: str | None = None,
@@ -40,7 +61,7 @@ def list_items(
     max_qty_exclusive: bool = False,
     db_path: str | Path | None = None,
 ) -> list[Item]:
-    """List items with optional filtering by station_code, text query, min_qty (> or >=), or max_qty (< or <=)."""
+    """List items with optional filtering by station_code, multi-token text query, min_qty (> or >=), or max_qty (< or <=)."""
     clauses: list[str] = []
     params: list[object] = []
 
@@ -48,9 +69,10 @@ def list_items(
         clauses.append("UPPER(station_code) = UPPER(?)")
         params.append(station_code.strip())
     if query:
-        clauses.append("(LOWER(ItemCode) LIKE LOWER(?) OR LOWER(ItemDesc) LIKE LOWER(?))")
-        like = f"%{query.strip()}%"
-        params.extend([like, like])
+        tokens = _tokenize_query(query)
+        for tok in tokens:
+            clauses.append("LOWER(ItemCode || ' ' || ItemDesc) LIKE ?")
+            params.append(f"%{tok}%")
     if min_qty is not None:
         op = ">" if min_qty_exclusive else ">="
         clauses.append(f"qty {op} ?")

@@ -172,6 +172,48 @@ GOLDEN_CASES: list[EvalCase] = [
         expected_codes=["ITM-201"],
         check_last_items=True,
     ),
+    EvalCase(
+        name="desc_hydraulic_valve",
+        prompt="find hydraulic valve",
+        expected_tool="list_items",
+        expected_codes=["ITM-101"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="desc_cooling_fans_plural",
+        prompt="do we have any cooling fans?",
+        expected_tool="list_items",
+        expected_codes=["ITM-202"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="desc_where_usb_scanner",
+        prompt="where is the usb scanner?",
+        expected_tool="list_items",
+        expected_codes=["ITM-102"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="desc_steel_bolts",
+        prompt="show me steel bolts",
+        expected_tool="list_items",
+        expected_codes=["ITM-201"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="desc_check_battery_12v",
+        prompt="check battery 12v",
+        expected_tool="list_items",
+        expected_codes=["ITM-401"],
+        check_last_items=True,
+    ),
+    EvalCase(
+        name="desc_emergency_button",
+        prompt="emergency button",
+        expected_tool="list_items",
+        expected_codes=["ITM-403"],
+        check_last_items=True,
+    ),
     # --- Multi-turn rolling memory checks ---
     EvalCase(
         name="multiturn_blr_then_above12",

@@ -57,10 +57,23 @@ def run_tests() -> None:
             assert r.status_code == 200
             assert [it["ItemCode"] for it in r.json()] == ["ITM-101", "ITM-102"]
 
-            # Search by description keyword
+            # Search by description keyword (single, multi-token non-contiguous, reordered, and plural)
             r = client.get("/items", params={"query": "valve"})
             assert r.status_code == 200
             assert len(r.json()) == 1 and r.json()[0]["ItemCode"] == "ITM-101"
+
+            for q_text, expected_code in [
+                ("hydraulic valve", "ITM-101"),
+                ("steel bolts", "ITM-201"),
+                ("usb scanner", "ITM-102"),
+                ("battery 12v", "ITM-401"),
+                ("emergency button", "ITM-403"),
+                ("cooling fans", "ITM-202"),
+            ]:
+                r = client.get("/items", params={"query": q_text})
+                assert r.status_code == 200
+                got = [it["ItemCode"] for it in r.json()]
+                assert got == [expected_code], f"query={q_text!r} got {got}"
 
             # Create new item
             r = client.post(
