@@ -1,70 +1,66 @@
-# Production Architecture & Read-Only Guardrails: 500-Table Live Sybase DB
+# Read-only architecture and guardrails for a 500-table Sybase database
 
-This document captures the target architecture, tradeoffs, and operational guardrails for scaling this local SQLite prototype to a **read-only enterprise Sybase database (500+ tables, millions of live rows)** supporting natural-language querying (Use Case 1) and follow-up Email / Excel / PDF exports (Use Case 2).
+This document defines the target architecture, tradeoffs, and operational guardrails for scaling this local SQLite prototype to a read-only enterprise Sybase database with more than 500 tables and millions of changing rows. It covers natural-language filtering (Use Case 1) and follow-up email, Excel, and PDF exports (Use Case 2).
 
----
+## 1. Embed metadata, never live rows
 
-## 1. Core Design Principle: Embed Metadata, Never Live Rows
+With millions of changing rows, transactional data must stay live in Sybase rather than in an embedding index.
 
-With millions of continuously changing rows, **transactional data must stay live in Sybase**—never embedded into a vector database.
+Use embeddings only for metadata and tool retrieval. Index a curated catalog of approved Sybase views, stored procedures, REST endpoints, column glossaries, and sample enum values so each user prompt narrows 500 tables down to the top 3 to 5 relevant views or tools in about 15 ms.
 
-Instead, embeddings are used strictly for **Metadata / Tool RAG**: indexing a curated catalog of approved **Sybase Views, Stored Procedures, REST endpoints, column glossaries, and sample enum values** so each user prompt narrows 500+ tables down to the top 3–5 relevant views or tools in ~15 ms.
-
----
-
-## 2. Two-Tier Read-Only Architecture
+## 2. Two-tier read-only architecture
 
 ```mermaid
 flowchart TD
-    Q["User Prompt"] --> Emb["Local Embedding Model (Metadata / Tool Retrieval)"]
-    Emb --> Cat["Curated Metadata Catalog (Approved Views, Stored Procs, Glossaries)"]
+    Q["User prompt"] --> Emb["Local embedding model (metadata and tool retrieval)"]
+    Emb --> Cat["Curated metadata catalog (approved views, stored procedures, glossaries)"]
 
-    Cat --> Router{"Query Pattern"}
+    Cat --> Router{"Query pattern"}
 
-    Router -->|"Tier A: Known Workflows (80%)"| Tools["Parameterized Stored Procs / REST Service Layer"]
-    Router -->|"Tier B: Ad-Hoc Cross-Table Reporting (20%)"| SQLGen["Constrained Sybase Text-to-SQL (7B-14B Coder / Server LLM)"]
+    Router -->|"Tier A: Known workflows (80%)"| Tools["Parameterized stored procedures or REST service layer"]
+    Router -->|"Tier B: Ad-hoc cross-table reporting (20%)"| SQLGen["Constrained Sybase Text-to-SQL (7B to 14B coder or server LLM)"]
 
-    SQLGen --> Guard["SQL Harness Guard (sqlglot tsql: SELECT-only, View Allowlist, TOP N, Timeout)"]
-    Guard --> Views["Sybase Read Replica / Read-Only Reporting Views"]
+    SQLGen --> Guard["SQL validator (sqlglot tsql: SELECT only, view allowlist, TOP N, timeout)"]
+    Guard --> Views["Sybase read replica and read-only reporting views"]
     Tools --> Views
 
-    Views --> Handle["Session Harness stores Result Set + Row Cap"]
-    Handle --> Export["Deterministic Renderer (Table / HTML Email / Excel / PDF)"]
+    Views --> Handle["Session state stores result set and row cap"]
+    Handle --> Export["Python renderer (table, HTML email, Excel, PDF)"]
 ```
 
-### Tier A — Tool-RAG + Parameterized Stored Procedures / REST Services *(Recommended Primary Path)*
-* Embed plain-English descriptions of your **approved REST endpoints / Sybase stored procedures** (even across dozens of workflows).
-* On each request, retrieval surfaces only the **top 3–5 matching tools** to the LLM.
-* **Strengths:** Uses Sybase indexes predictably, zero T-SQL syntax errors, airtight row/station AuthZ, and works reliably even on a lightweight **3B CPU model**.
+### Tier A: Tool retrieval with parameterized stored procedures or REST services
 
-### Tier B — Schema-RAG + Constrained Text-to-SQL *(For Open-Ended Reporting)*
-* Embed **20–50 curated read-only Sybase Views** (not raw 500 tables), enriched with business definitions, join keys, and sample values (e.g., `station_code: STN-BLR, STN-DEL`).
-* Validate every generated query through an AST parser (`sqlglot` with `tsql` dialect) before execution, with at most **1 self-heal retry** on Sybase error.
-* **Model Sizing Note:** While `Qwen2.5-3B` works well for **Tier A**, multi-table Sybase T-SQL generation (**Tier B**) requires a stronger SQL model (e.g., `Qwen2.5-Coder-7B / 14B` on a GPU server or an approved enterprise LLM endpoint).
+Embed plain-English descriptions of your approved REST endpoints or Sybase stored procedures. On each request, retrieval passes only the top 3 to 5 matching tools to the model.
 
----
+Tier A uses Sybase indexes consistently, avoids T-SQL syntax errors, enforces row and station authorization in code, and runs on a lightweight 3B CPU model.
 
-## 3. The 6 Production Risks (Even in Read-Only Mode)
+### Tier B: Schema retrieval with constrained Text-to-SQL
 
-Removing write access prevents data corruption, **but read-only access on a 500-table, multi-million-row Sybase DB still carries six critical risks**:
+Embed 20 to 50 curated read-only Sybase views instead of all 500 raw tables, enriched with business definitions, join keys, and sample values (for example, `station_code` values `STN-BLR` and `STN-DEL`).
 
-| # | Risk | Why It Happens on Live Sybase | Required Mitigation |
+Validate every generated query through an AST parser (`sqlglot` with the `tsql` dialect) before execution, and allow at most 1 syntax retry on a Sybase error.
+
+While `Qwen2.5-3B` handles Tier A well, multi-table Sybase T-SQL generation in Tier B requires a larger SQL-capable model such as `Qwen2.5-Coder-7B` or `14B` on a GPU server, or an approved enterprise LLM API.
+
+## 3. Six production risks in read-only mode
+
+Removing write access prevents data corruption, but read-only queries against a 500-table, multi-million-row Sybase database still carry six risks:
+
+| # | Risk | Cause on live Sybase | Mitigation |
 | :--- | :--- | :--- | :--- |
-| **1** | **OLTP Locking, Table Scans & `tempdb` Exhaustion** | Default Sybase read locks can block concurrent OLTP writers; unindexed `LIKE '%...%'` or bad joins across million-row tables saturate CPU/`tempdb`. | Query a **read replica / reporting DB**; configure Sybase resource limits (`sp_add_resource_limit` for max I/O, elapsed time, and rowcount); apply strict query timeouts and `AT ISOLATION READ UNCOMMITTED` where dirty reads are acceptable. |
-| **2** | **Silent Wrong Numbers** | 500-table legacy DBs contain lookalike tables (`inv_mstr`, `inv_hist`, `inv_staging`, `inv_archive`) and hidden filters (`active_flag = 'Y'`, `is_deleted = 0`). Queries succeed with zero errors while returning stale or double-counted totals. | Never expose all 500 raw tables. Expose **curated reporting Views** that bake in active flags and canonical joins once, and guard regressions with an automated **eval harness**. |
-| **3** | **Read-Side Data Leaks (AuthZ)** | Read-only does not mean public—500 tables likely include PII, HR/payroll, vendor margins, or restricted stations/tenants. | Grant the AI Sybase login `SELECT` **only** on the explicit allowlist of approved Views / Stored Procs. Enforce station/user scoping deterministically in code or Views—never in prompts. |
-| **4** | **Result-Set & Export Blow-Ups** | A broad prompt (*"all items with qty > 0, send as PDF"*) on millions of rows can OOM the service or generate oversized email attachments. | Enforce mandatory **`SELECT TOP N`** and per-format caps (e.g., **TOP 200** for chat/email/PDF with a truncation notice; hard cap + streaming writer for `.xlsx`). |
-| **5** | **Sybase T-SQL Dialect Mismatches** | General open-source LLMs default to Postgres/SQLite syntax (`LIMIT`, `ILIKE`, `||`, `COALESCE`) rather than Sybase T-SQL (`TOP`, `ISNULL`, `+`, `CONVERT`, case-sensitive collations). | Prefer **Tier A** parameterized procedures/tools for recurring flows; in **Tier B**, enforce `sqlglot` (`tsql`) parsing/rewriting + 1 bounded retry. |
-| **6** | **Auditability & Data-to-Prompt Injection** | Enterprise clients require audit trails of who queried what, and feeding raw DB text fields back into an LLM creates prompt-injection risk. | Log `(user, prompt, tool_or_sql, row_count, latency_ms)` on every call, and use **1-hop deterministic rendering** (Python formats tables, `.xlsx`, `.pdf`, and HTML emails directly so DB cell text never loops back into the LLM). |
+| 1 | OLTP locking, full table scans, and `tempdb` exhaustion | Default Sybase read locks can block concurrent writers. Unindexed `LIKE '%...%'` filters or bad joins across million-row tables saturate CPU and `tempdb`. | Query a read replica or reporting database. Configure Sybase resource limits (`sp_add_resource_limit` for max I/O, elapsed time, and rowcount), apply client query timeouts, and use `AT ISOLATION READ UNCOMMITTED` where dirty reads are acceptable. |
+| 2 | Silent wrong numbers | Legacy 500-table schemas contain lookalike tables (`inv_mstr`, `inv_hist`, `inv_staging`, `inv_archive`) and hidden active filters (`active_flag = 'Y'`, `is_deleted = 0`). Queries succeed while returning stale or double-counted totals. | Expose curated reporting views that enforce active flags and canonical joins in one place, and check regressions with an automated evaluation suite. |
+| 3 | Read-side data leaks | Read-only access is not public access. Some of the 500 tables hold PII, HR records, vendor margins, or other stations' restricted data. | Grant the AI Sybase login `SELECT` only on allowlisted reporting views and stored procedures. Enforce station and user scoping in code or views, never in prompts. |
+| 4 | Result-set and export blow-ups | Broad prompts such as `"all items with qty > 0, send as PDF"` can match hundreds of thousands of rows, exhaust Python memory, or exceed email attachment limits. | Inject `SELECT TOP N` and apply per-format row caps (for example, `TOP 200` for chat, email, and PDF with a truncation notice, plus a hard row cap and streaming writer for `.xlsx`). |
+| 5 | Sybase T-SQL dialect errors | General open-source LLMs default to Postgres or SQLite syntax (`LIMIT`, `ILIKE`, `||`, `COALESCE`) instead of Sybase T-SQL (`TOP`, `ISNULL`, `+`, `CONVERT`, case-sensitive collations). | Use Tier A parameterized procedures for recurring workflows. In Tier B, parse and validate with `sqlglot` (`tsql`) and allow at most 1 retry. |
+| 6 | Audit trail gaps and data-to-prompt injection | Enterprise deployments require a record of who ran each query. Feeding raw database text back into an LLM also creates prompt-injection risk. | Log `(user, prompt, tool_or_sql, row_count, latency_ms)` on every call. Use 1-hop Python rendering for tables, `.xlsx`, `.pdf`, and HTML emails so database cell text does not loop back into the LLM. |
 
----
+## 4. Pre-production checklist
 
-## 4. Pre-Production Checklist (Client / DBA Alignment)
-
-- [ ] **Dedicated read-only Sybase login** pointing to a read replica / reporting instance (no write grants anywhere).
-- [ ] **Explicit object allowlist:** `SELECT` / `EXECUTE` granted only on approved reporting Views and Stored Procedures (never `db_datareader` across all 500 tables).
-- [ ] **Sybase resource limits & timeouts** enabled (`sp_add_resource_limit` + client driver query timeout).
-- [ ] **Enriched metadata catalog** prepared for the approved Views/Procs (business descriptions, column meanings, indexed filter columns, sample codes).
-- [ ] **Row caps defined per channel:** Chat table, Email body, PDF report, and Excel `.xlsx` attachment.
-- [ ] **Audit logging enabled** for all natural-language requests, resolved tool/SQL calls, row counts, and export artifacts.
-- [ ] **Eval harness expanded** with client-approved golden queries and expected outputs before rollout.
+- [ ] Provision a dedicated read-only Sybase login pointing to a read replica or reporting instance with no write grants.
+- [ ] Grant `SELECT` and `EXECUTE` only on allowlisted reporting views and stored procedures rather than all 500 tables.
+- [ ] Enable Sybase resource limits (`sp_add_resource_limit`) and client driver query timeouts.
+- [ ] Build the enriched metadata catalog for approved views and procedures (business descriptions, column definitions, indexed filter columns, sample codes).
+- [ ] Set explicit row caps for chat tables, email bodies, PDF reports, and Excel `.xlsx` exports.
+- [ ] Enable audit logging for user prompts, resolved tools or SQL, row counts, and generated export files.
+- [ ] Expand the evaluation suite with client-approved queries and expected outputs before rollout.
