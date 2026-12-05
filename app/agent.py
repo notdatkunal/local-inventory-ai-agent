@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -23,8 +24,9 @@ from app.schemas import (
     InsufficientStockError,
     Item,
     ItemNotFoundError,
+    SqlGuardError,
 )
-from app.services import item_service
+from app.services import embedding_service, item_service, sql_rag_service
 from tool_service import LocalToolService, ToolCall, resolve_default_model_path
 
 MAX_HISTORY_TURNS = 3
@@ -46,6 +48,27 @@ RAG_MASTER_PROMPT = (
     "You are a precise inventory analyst. Answer the user's question ONLY using the "
     "Inventory Context provided below. Cite exact ItemCode, qty, and station_code values. "
     "If the answer is not in the context, say you do not have that data. Keep replies concise."
+)
+
+SQL_MASTER_PROMPT = (
+    "You are a SQLite SQL expert. Write a SINGLE read-only SELECT query answering the user's question "
+    "using ONLY the schema provided below.\n"
+    "Rules:\n"
+    "1. Output ONLY raw SQL (no markdown fences, no explanation).\n"
+    "2. Use ONLY read-only SELECT statements. NEVER write DROP, DELETE, UPDATE, INSERT, or PRAGMA.\n"
+    "3. When `v_inventory_overview` is provided, query `v_inventory_overview` DIRECTLY with NO JOIN—it already has all Item, Station, Supplier, reorder_level, and stock_value columns.\n"
+    "4. Use case-insensitive comparisons for text codes/regions (e.g. UPPER(region) = 'SOUTH', UPPER(station_code) = 'STN-BLR').\n"
+    "5. Include ORDER BY and LIMIT 50 (or smaller if requested)."
+)
+
+_SQL_WRITE_INTENT_RE = re.compile(
+    r"\b(delete|drop|truncate|update|insert|alter|create\s+table|wipe|erase)\b",
+    re.IGNORECASE,
+)
+
+SQL_SYNTHESIS_PROMPT = (
+    "You are a helpful inventory analyst. Summarize the SQL query results clearly and concisely "
+    "for the user using ONLY the exact numbers and values in the provided result rows."
 )
 
 _STOPWORDS = {
@@ -133,6 +156,20 @@ def format_items_table(items: list[Item]) -> str:
     for it in items:
         lines.append(f"| {it.ItemCode} | {it.ItemDesc} | {it.qty} | {it.station_code} |")
     return "\n".join(lines)
+
+
+def format_rows_table(columns: list[str], rows: list[dict[str, Any]]) -> str:
+    """Deterministically format arbitrary read-only SQL rows as a Markdown table."""
+    if not rows:
+        return "Query returned 0 rows."
+    cols = columns or list(rows[0].keys())
+    header = "| " + " | ".join(cols) + " |"
+    sep = "| " + " | ".join(":---" for _ in cols) + " |"
+    body = [
+        "| " + " | ".join(str(row.get(c, "")) for c in cols) + " |"
+        for row in rows
+    ]
+    return "\n".join([f"Returned {len(rows)} row(s):", header, sep, *body])
 
 
 def _format_turn_for_memory(
@@ -361,6 +398,24 @@ class InventoryAgent:
                 max_qty_exclusive=max_qty_exclusive,
                 db_path=db_path,
             )
+            # Hybrid semantic fallback: if a description search had 0 exact keyword hits,
+            # rank semantically via bge-small-en-v1.5 (e.g. 'fasteners' -> Hex Bolt).
+            if not items and clean_query and not re.match(r"^itm-\d+$", clean_query.lower()):
+                try:
+                    sem_matches = embedding_service.semantic_search_items(
+                        query=clean_query,
+                        station_code=clean_station,
+                        min_qty=min_qty,
+                        min_qty_exclusive=min_qty_exclusive,
+                        max_qty=max_qty,
+                        max_qty_exclusive=max_qty_exclusive,
+                        top_k=3,
+                        min_score=0.58,
+                        db_path=db_path,
+                    )
+                    items = [m.item for m in sem_matches]
+                except Exception:
+                    pass
             self.last_items = items
             return [it.model_dump() for it in items]
 
@@ -385,15 +440,159 @@ class InventoryAgent:
             except (ItemNotFoundError, InsufficientStockError, ValueError) as exc:
                 return {"error": str(exc)}
 
+    def _ask_sql_rag(self, question: str, fast: bool) -> AgentAskResponse:
+        """
+        Dynamic Schema-RAG + Guarded Read-Only Text-to-SQL:
+        1. Fast 0ms read-only write-intent check.
+        2. Embed question & retrieve focused schema/view DDL cards via bge-small-en-v1.5.
+        3. Generate a single SQLite SELECT query with Qwen2.5-3B.
+        4. Validate via sqlglot AST guard + execute on ?mode=ro SQLite (with max 1 syntax self-heal).
+        5. Format deterministically (fast=True) or add a dynamic LLM synthesis pass (fast=False).
+        """
+        if _SQL_WRITE_INTENT_RE.search(question):
+            return AgentAskResponse(
+                mode="sql",
+                answer="Blocked read-only SQL request: write/delete operations are not permitted in SQL mode.",
+                latency_ms=0.0,
+                tokens_per_sec=0.0,
+            )
+
+        restricted = sql_rag_service.find_restricted_table_mention(
+            question, db_path=self.db_path
+        )
+        if restricted is not None:
+            return AgentAskResponse(
+                mode="sql",
+                answer=(
+                    f"Blocked read-only SQL request: access to restricted table '{restricted}' "
+                    "is not permitted."
+                ),
+                latency_ms=0.0,
+                tokens_per_sec=0.0,
+            )
+
+        retrieved = sql_rag_service.retrieve_schema_cards(question, top_k=3)
+        schema_names = [card.name for card, _ in retrieved]
+        schema_context = "\n\n".join(card.prompt_block() for card, _ in retrieved)
+
+        user_prompt = f"### Schema Context\n{schema_context}\n\n### User Question\n{question}\n\nSQL:"
+        gen = self.service.complete(
+            system_prompt=SQL_MASTER_PROMPT,
+            user_prompt=user_prompt,
+            max_tokens=180,
+            temperature=0.0,
+        )
+        total_ms = gen.latency_ms
+        total_tokens = gen.completion_tokens
+        candidate_sql = gen.content
+
+        sql_res = None
+        last_error: str | None = None
+        for attempt in range(2):
+            try:
+                sql_res = sql_rag_service.execute_readonly_sql(
+                    candidate_sql, db_path=self.db_path
+                )
+                break
+            except SqlGuardError as exc:
+                # Policy/security violation (write attempt or forbidden table): never retry to bypass
+                last_error = str(exc)
+                break
+            except sqlite3.Error as exc:
+                last_error = f"SQLite execution error: {exc}"
+                if attempt == 0:
+                    repair_prompt = (
+                        f"### Schema Context\n{schema_context}\n\n"
+                        f"### User Question\n{question}\n\n"
+                        f"### Previous SQL (failed)\n{candidate_sql}\n\n"
+                        f"### Error\n{exc}\n\n"
+                        "Write the corrected single SELECT SQL only:"
+                    )
+                    repaired = self.service.complete(
+                        system_prompt=SQL_MASTER_PROMPT,
+                        user_prompt=repair_prompt,
+                        max_tokens=180,
+                        temperature=0.0,
+                    )
+                    total_ms += repaired.latency_ms
+                    total_tokens += repaired.completion_tokens
+                    candidate_sql = repaired.content
+
+        if sql_res is None:
+            tps = (total_tokens / (total_ms / 1000.0)) if total_ms > 0 else 0.0
+            return AgentAskResponse(
+                mode="sql",
+                answer=f"Blocked/failed read-only SQL query: {last_error}",
+                retrieved_schemas=schema_names,
+                generated_sql=candidate_sql,
+                latency_ms=round(total_ms, 1),
+                tokens_per_sec=round(tps, 1),
+            )
+
+        table_text = format_rows_table(sql_res.columns, sql_res.rows)
+        trace = AgentToolTrace(
+            name="run_readonly_sql",
+            arguments={"sql": sql_res.sql},
+            result={"row_count": sql_res.row_count, "columns": sql_res.columns},
+        )
+
+        # Populate last_items if the SQL result contains core Item columns
+        item_rows: list[Item] = []
+        if {"ItemCode", "ItemDesc", "qty", "station_code"}.issubset(set(sql_res.columns)):
+            item_rows = [
+                Item(
+                    ItemCode=r["ItemCode"],
+                    ItemDesc=r["ItemDesc"],
+                    qty=int(r["qty"]),
+                    station_code=r["station_code"],
+                )
+                for r in sql_res.rows
+            ]
+            self.last_items = item_rows
+
+        answer = table_text
+        if not fast:
+            synth_prompt = (
+                f"### Question\n{question}\n\n"
+                f"### Executed Read-Only SQL\n{sql_res.sql}\n\n"
+                f"### Result Rows\n{table_text}\n\n"
+                "Write a concise summary answering the question from these exact rows:"
+            )
+            synth = self.service.complete(
+                system_prompt=SQL_SYNTHESIS_PROMPT,
+                user_prompt=synth_prompt,
+                max_tokens=200,
+                temperature=0.0,
+            )
+            total_ms += synth.latency_ms
+            total_tokens += synth.completion_tokens
+            answer = f"{synth.content}\n\n{table_text}"
+
+        tps = (total_tokens / (total_ms / 1000.0)) if total_ms > 0 else 0.0
+        return AgentAskResponse(
+            mode="sql",
+            answer=answer,
+            tool_calls=[trace],
+            retrieved_items=item_rows,
+            retrieved_schemas=schema_names,
+            generated_sql=sql_res.sql,
+            rows=sql_res.rows,
+            latency_ms=round(total_ms, 1),
+            tokens_per_sec=round(tps, 1),
+        )
+
     def ask(
         self,
         question: str,
-        mode: Literal["tool", "rag"] = "tool",
+        mode: Literal["tool", "rag", "sql"] = "tool",
         fast: bool = False,
         use_history: bool = True,
     ) -> AgentAskResponse:
         with self._lock:
             active_history = self.history if use_history else None
+
+            if mode == "sql":
+                return self._ask_sql_rag(question, fast=fast)
 
             if mode == "rag":
                 selected, context = retrieve_rag_context(question, db_path=self.db_path)

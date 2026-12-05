@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Query, Request, status
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from app.agent import get_inventory_agent
 from app.db import init_db
@@ -17,9 +18,12 @@ from app.schemas import (
     ItemNotFoundError,
     ItemUpdate,
     QtyAdjustRequest,
+    SemanticItemMatch,
+    SqlGuardError,
+    SqlQueryResult,
     StationSummary,
 )
-from app.services import item_service
+from app.services import embedding_service, item_service, sql_rag_service
 
 
 @asynccontextmanager
@@ -51,6 +55,16 @@ async def _stock_error_handler(_request: Request, exc: InsufficientStockError) -
     return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(exc)})
 
 
+@app.exception_handler(SqlGuardError)
+async def _sql_guard_handler(_request: Request, exc: SqlGuardError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"detail": str(exc)})
+
+
+class ReadonlySqlRequest(BaseModel):
+    sql: str = Field(..., min_length=1, description="Read-only SELECT query over allowlisted tables/views")
+    max_limit: int = Field(default=100, ge=1, le=500)
+
+
 @app.get("/health", operation_id="health_check")
 def health() -> dict[str, str]:
     """Return service health status."""
@@ -74,6 +88,26 @@ def list_items(
         min_qty_exclusive=min_qty_exclusive,
         max_qty=max_qty,
         max_qty_exclusive=max_qty_exclusive,
+    )
+
+
+@app.get("/items/semantic-search", response_model=list[SemanticItemMatch], operation_id="semantic_search_items")
+def semantic_search_items(
+    query: str = Query(..., min_length=1, description="Natural-language / synonym query, e.g. 'fasteners for mounting'"),
+    station_code: str | None = Query(default=None, description="Optional hard SQL filter on station_code"),
+    min_qty: int | None = Query(default=None, ge=0, description="Optional hard SQL filter on min_qty"),
+    min_qty_exclusive: bool = Query(default=False, description="Strict > when true"),
+    top_k: int = Query(default=5, ge=1, le=20),
+    min_score: float = Query(default=0.50, ge=0.0, le=1.0),
+) -> list[SemanticItemMatch]:
+    """Hybrid search: exact SQL filters + local BGE embedding semantic ranking over ItemDesc."""
+    return embedding_service.semantic_search_items(
+        query=query,
+        station_code=station_code,
+        min_qty=min_qty,
+        min_qty_exclusive=min_qty_exclusive,
+        top_k=top_k,
+        min_score=min_score,
     )
 
 
@@ -115,9 +149,18 @@ def get_station_summary(
     return item_service.get_station_summary(station_code=station_code)
 
 
+@app.post("/sql/query", response_model=SqlQueryResult, operation_id="run_readonly_sql")
+def run_readonly_sql(payload: ReadonlySqlRequest) -> SqlQueryResult:
+    """Validate SQL through sqlglot AST guardrails and execute strictly read-only."""
+    return sql_rag_service.execute_readonly_sql(
+        raw_sql=payload.sql,
+        max_limit=payload.max_limit,
+    )
+
+
 @app.post("/agent/ask", response_model=AgentAskResponse, operation_id="ask_inventory_agent")
 def ask_inventory_agent(payload: AgentAskRequest) -> AgentAskResponse:
-    """Ask the local AI model a question or command using tool calling ('tool') or Simple RAG ('rag')."""
+    """Ask the local AI model using typed tools ('tool'), Simple RAG ('rag'), or Dynamic Schema-RAG SQL ('sql')."""
     return get_inventory_agent().ask(
         question=payload.question,
         mode=payload.mode,

@@ -10,11 +10,13 @@ def main() -> None:
     agent = InventoryAgent()
     print(f"Ready! Model: {agent.service.model_path.name} (KV warmup: {agent.warmup_ms:.0f} ms)")
     print("Modes:")
-    print("  <question>        -> Fast 1-hop tool call + exact deterministic table (3-turn memory)")
-    print("  /full <question>  -> 2-turn tool call + natural-language LLM summary")
-    print("  /rag <question>   -> Simple RAG + master prompt (read-only grounded answer)")
-    print("  /reset            -> Clear conversation memory")
-    print("  exit              -> Quit\n")
+    print("  <question>           -> Fast 1-hop tool call + exact table + semantic fallback (3-turn memory)")
+    print("  /sql <question>      -> Dynamic Schema-RAG (BGE) + guarded read-only SQL (sqlglot)")
+    print("  /sqlfull <question>  -> Dynamic Schema-RAG SQL + 2nd LLM insight synthesis")
+    print("  /full <question>     -> 2-turn tool call + natural-language LLM summary")
+    print("  /rag <question>      -> Simple RAG + master prompt (read-only grounded answer)")
+    print("  /reset               -> Clear conversation memory")
+    print("  exit                 -> Quit\n")
 
     while True:
         try:
@@ -32,7 +34,7 @@ def main() -> None:
             agent.reset_history()
             print("Memory cleared.\n")
             continue
-        if raw in {"/rag", "/full"}:
+        if raw in {"/rag", "/full", "/sql", "/sqlfull"}:
             print(f"Usage: {raw} <your question>\n")
             continue
 
@@ -48,9 +50,21 @@ def main() -> None:
             mode = "tool"
             fast = False
             question = raw[6:].strip()
+        elif raw.startswith("/sql "):
+            mode = "sql"
+            fast = True
+            question = raw[5:].strip()
+        elif raw.startswith("/sqlfull "):
+            mode = "sql"
+            fast = False
+            question = raw[9:].strip()
 
         res = agent.ask(question=question, mode=mode, fast=fast)
-        if res.tool_calls:
+        if res.retrieved_schemas:
+            print(f"  [schema-rag] top schemas: {', '.join(res.retrieved_schemas)}")
+        if res.generated_sql:
+            print(f"  [sqlglot-ro] {res.generated_sql}")
+        elif res.tool_calls:
             for tc in res.tool_calls:
                 print(f"  [tool] {tc.name}({json.dumps(tc.arguments)})")
         if mode == "rag":

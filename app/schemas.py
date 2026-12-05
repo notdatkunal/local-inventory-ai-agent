@@ -36,15 +36,32 @@ class StationSummary(BaseModel):
     out_of_stock_count: int
 
 
+class SemanticItemMatch(BaseModel):
+    item: Item
+    score: float
+
+
+class SqlQueryResult(BaseModel):
+    sql: str
+    columns: list[str]
+    rows: list[dict[str, Any]]
+    row_count: int
+    truncated: bool = False
+
+
 class AgentAskRequest(BaseModel):
     question: str = Field(..., min_length=1, description="Natural-language question or command for the inventory AI")
-    mode: Literal["tool", "rag"] = Field(
+    mode: Literal["tool", "rag", "sql"] = Field(
         default="tool",
-        description="'tool' uses function calling (can read & mutate DB); 'rag' uses Simple RAG + master prompt (read-only)",
+        description=(
+            "'tool' uses typed function calling; "
+            "'rag' uses Simple RAG + master prompt; "
+            "'sql' uses Dynamic Schema-RAG (BGE embeddings) + guarded read-only Text-to-SQL (sqlglot)"
+        ),
     )
     fast: bool = Field(
         default=False,
-        description="In 'tool' mode, return structured tool results in 1 LLM hop (~1s) without a 2nd summary pass",
+        description="In 'tool' or 'sql' mode, render exact deterministic tables in 1 hop without a 2nd LLM summary pass",
     )
 
 
@@ -55,10 +72,13 @@ class AgentToolTrace(BaseModel):
 
 
 class AgentAskResponse(BaseModel):
-    mode: Literal["tool", "rag"]
+    mode: Literal["tool", "rag", "sql"]
     answer: str
     tool_calls: list[AgentToolTrace] = Field(default_factory=list)
     retrieved_items: list[Item] = Field(default_factory=list)
+    retrieved_schemas: list[str] = Field(default_factory=list)
+    generated_sql: str | None = None
+    rows: list[dict[str, Any]] = Field(default_factory=list)
     latency_ms: float
     tokens_per_sec: float
 
@@ -72,4 +92,9 @@ class ItemAlreadyExistsError(Exception):
 
 
 class InsufficientStockError(Exception):
+    pass
+
+
+class SqlGuardError(Exception):
+    """Raised when a generated SQL statement violates read-only AST or allowlist rules."""
     pass

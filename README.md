@@ -10,7 +10,9 @@ A self-contained local Python AI agent service over a SQLite inventory database 
 * **Fast CPU Tool Calling:** Uses `llama-cpp-python` compiled with native AVX2/FMA, tuned for physical CPU cores (`n_threads=4`, `n_threads_batch=4`, `flash_attn=False`), with KV-cache prefix warmup and 1-hop deterministic Markdown table rendering (zero hallucinated numbers).
 * **Natural-Language Querying:** Supports station + quantity filtering (`>`, `>=`, `<`, `<=`, `=`), multi-token & plural-tolerant `ItemDesc` searches (e.g., `"hydraulic valve"`, `"steel bolts"`, `"usb scanner"`), stock mutations, and 3-turn rolling native ChatML memory (`"Show all items at STN-BLR"` → `"only above 12"`).
 * **Deterministic Runtime Harness:** Argument grounding guardrails prevent small-model hallucinations on casual/feedback turns (`"wait it looks inaccurate"` → no tool call).
-* **Verified by Automated Evals:** **31/31 (100.0%)** pass rate on [`tests/eval_agent.py`](tests/eval_agent.py) using `Qwen2.5-3B-Instruct (Q4_K_M)`.
+* **Verified by Automated Evals:** **31/31 (100.0%)** on typed tool calling ([`tests/eval_agent.py`](tests/eval_agent.py)) and **9/9 (100.0%)** on Dynamic Schema-RAG SQL + `sqlglot` guardrails + BGE semantic fallback ([`tests/eval_sql_rag.py`](tests/eval_sql_rag.py)).
+* **Dynamic Schema-RAG + Guarded Read-Only SQL (`mode="sql"`):** Uses local `bge-small-en-v1.5` GGUF embeddings (~12 ms/embed on CPU) to retrieve curated DDL/view cards (`v_inventory_overview`, `Item`, `Station`, `Supplier`, `ItemSupplier`), validates generated SQL via **`sqlglot`** AST checks (`SELECT`-only, allowlisted tables/views, T-SQL `TOP` → `LIMIT` transpilation, `LIMIT <= 100`), executes on a `?mode=ro` SQLite connection, and supports optional LLM synthesis (`/sqlfull`).
+* **Hybrid Semantic Search:** Exact SQL filters combined with `bge-small-en-v1.5` cosine ranking (`GET /items/semantic-search` and automatic fallback in `list_items`, e.g. `"fasteners for mounting"` → `Stainless Steel Hex Bolt M8 Pack`).
 
 ---
 
@@ -59,14 +61,16 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 3. Download a GGUF model into `models/`
-Default model (**Qwen2.5-3B-Instruct Q4_K_M**, ~1.95 GB — 100% on the eval suite):
+### 3. Download GGUF models into `models/`
+Default chat/tool/SQL model (**Qwen2.5-3B-Instruct Q4_K_M**, ~1.95 GB) + local embedding model (**bge-small-en-v1.5 Q8_0**, ~35 MB):
 ```bash
 mkdir -p models
 curl -fL -o models/qwen2.5-3b-instruct-q4_k_m.gguf \
   https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf
+curl -fL -o models/bge-small-en-v1.5-q8_0.gguf \
+  https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf
 ```
-*(Optional lighter fallback: `qwen2.5-1.5b-instruct-q4_k_m.gguf`, ~1.04 GB; override anytime via `INVENTORY_MODEL_PATH`.)*
+*(Optional lighter fallback: `qwen2.5-1.5b-instruct-q4_k_m.gguf`, ~1.04 GB; override via `INVENTORY_MODEL_PATH` / `INVENTORY_EMBED_MODEL_PATH`.)*
 
 ### 4. Seed & inspect the SQLite database
 ```bash
@@ -94,6 +98,9 @@ INVENTORY_MODEL_PATH=models/qwen2.5-1.5b-instruct-q4_k_m.gguf .venv/bin/python -
 
 # 5. Run the 31-case automated live AI Agent eval harness
 .venv/bin/python -m tests.eval_agent
+
+# 6. Run the 9-case Dynamic Schema-RAG SQL + Guardrail + Semantic eval harness
+.venv/bin/python -m tests.eval_sql_rag
 ```
 
 Or invoke `InventoryAgent` directly from Python:
@@ -109,7 +116,9 @@ print(res.answer)
 Example session:
 * `Show me items from STN-BLR with qty above 12`
 * `only above 10` *(uses 3-turn memory)*
-* `find hydraulic valve` / `show me steel bolts` / `where is the usb scanner?`
+* `find hydraulic valve` / `show me steel bolts` / `show me fasteners for mounting` *(hybrid semantic fallback)*
+* `/sql Which items have qty below their reorder_level? Show ItemCode, qty, reorder_level, and supplier_name.`
+* `/sqlfull Summarize the top 2 highest stock_value items and their suppliers.`
 * `/rag Which item at STN-BLR is out of stock?`
 * `/full Deduct 5 from ITM-101 and tell me the new quantity`
 * `/reset` to clear conversation memory
@@ -125,10 +134,18 @@ curl "http://127.0.0.1:8000/items?station_code=STN-BLR&min_qty=10&min_qty_exclus
 curl "http://127.0.0.1:8000/items?query=steel+bolts"
 curl http://127.0.0.1:8000/stations/summary
 
-# Local AI Agent endpoint (mode: "tool" or "rag")
+# Hybrid semantic search (SQL filters + BGE embeddings)
+curl "http://127.0.0.1:8000/items/semantic-search?query=fasteners+for+mounting&top_k=3"
+
+# Guarded read-only SQL (sqlglot AST allowlist + ?mode=ro)
+curl -X POST http://127.0.0.1:8000/sql/query \
+  -H "Content-Type: application/json" \
+  -d '{"sql": "SELECT region, SUM(stock_value) AS total_value FROM v_inventory_overview GROUP BY region"}'
+
+# Local AI Agent endpoint (mode: "tool", "rag", or "sql")
 curl -X POST http://127.0.0.1:8000/agent/ask \
   -H "Content-Type: application/json" \
-  -d '{"question": "Show me items from STN-BLR with qty above 10", "mode": "tool", "fast": true}'
+  -d '{"question": "What is the total stock_value per region?", "mode": "sql", "fast": true}'
 ```
 
 ### Tests & Automated LLM Eval Harness
@@ -160,17 +177,20 @@ curl -X POST http://127.0.0.1:8000/agent/ask \
 
 ```text
 ├── app/
-│   ├── db.py                     # SQLite Item schema & sample data seeding
+│   ├── db.py                     # SQLite schema (Item, Station, Supplier, ItemSupplier, v_inventory_overview)
 │   ├── schemas.py                # Shared Pydantic models & domain exceptions
 │   ├── services/
-│   │   └── item_service.py       # Single source of truth (SQL, search, stock rules)
-│   ├── api.py                    # Thin FastAPI REST + /agent/ask endpoints
-│   ├── agent.py                  # Tool-calling agent, Simple RAG, grounding guard
-│   └── chat.py                   # Interactive terminal CLI
+│   │   ├── item_service.py       # Single source of truth (SQL, search, stock rules)
+│   │   ├── embedding_service.py  # Local bge-small-en-v1.5 embedder + hybrid semantic search
+│   │   └── sql_rag_service.py    # Schema-RAG DDL catalog + sqlglot AST guard + ?mode=ro executor
+│   ├── api.py                    # Thin FastAPI REST + /items/semantic-search + /sql/query + /agent/ask
+│   ├── agent.py                  # Tool calling, Simple RAG, Dynamic Schema-RAG SQL, grounding guards
+│   └── chat.py                   # Interactive terminal CLI (/sql, /sqlfull, /rag, /full, /reset)
 ├── tool_service.py               # CPU-tuned llama-cpp-python wrapper + KV warmup
 ├── tests/
-│   ├── test_api.py               # REST API, search, and service-layer tests
-│   └── eval_agent.py             # 31-case automated live LLM eval harness
+│   ├── test_api.py               # REST API, semantic search, sqlglot guard, and service-layer tests
+│   ├── eval_agent.py             # 31-case automated live LLM eval harness
+│   └── eval_sql_rag.py           # 9-case Dynamic Schema-RAG SQL + guardrail + semantic eval harness
 ├── docs/
 │   ├── architecture.md               # Reuse architecture & RAG vs Tool Calling vs MCP
 │   ├── model-upgrade.md              # 1.5B → 3B benchmark & decision record

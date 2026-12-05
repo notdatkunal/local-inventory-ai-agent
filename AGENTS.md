@@ -46,8 +46,9 @@ Always use the project virtualenv (`.venv/bin/...`):
 # Run API & shared service-layer tests
 .venv/bin/python -m tests.test_api
 
-# Run automated local LLM eval harness (Use Case 1 + core inventory checks)
+# Run automated local LLM eval harnesses
 .venv/bin/python -m tests.eval_agent
+.venv/bin/python -m tests.eval_sql_rag
 
 # Run local LLM tool-calling benchmark
 .venv/bin/python test.py
